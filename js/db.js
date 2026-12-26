@@ -103,7 +103,22 @@ function notifyDataChanged() {
 }
 
 // Menangani sinkronisasi lokal ke cloud
+let isLoggingOut = false;
+
+function getResetKey(userId) {
+    return userId ? `transaksiku_last_reset_${userId}` : 'transaksiku_last_reset';
+}
+
+function getDefaultWallets() {
+    return [
+        { id: 1, name: 'Dompet Tunai', balance: 0, type: 'cash' },
+        { id: 2, name: 'Rekening Bank', balance: 0, type: 'cash' },
+        { id: 3, name: 'Portofolio Saham', balance: 0, type: 'invest' }
+    ];
+}
+
 function triggerCloudSync() {
+    if (isLoggingOut) return;
     if (localStorage.getItem('transaksiku_user_logged_in') === 'true') {
         syncLocalToCloud().catch(err => console.error('Cloud sync failed:', err));
     }
@@ -212,34 +227,35 @@ async function pullCloudData(userId) {
             const cloudData = doc.data();
 
             // Periksa apakah cloud mengalami reset baru dari perangkat lain
-            const cloudReset = cloudData.last_reset;
-            const localReset = localStorage.getItem('transaksiku_last_reset');
-            if (cloudReset && cloudReset !== localReset) {
-                localStorage.setItem('transaksiku_last_reset', cloudReset);
+            const cloudReset = cloudData.last_reset || '';
+            const resetKey = getResetKey(userId);
+            const localReset = localStorage.getItem(resetKey) || '';
 
-                localStorage.removeItem('keuangan_wallets28');
-                localStorage.removeItem('keuangan_transactions28');
-                localStorage.removeItem('transaksiku_custom_categories');
-                localStorage.removeItem('transaksiku_hide_balances');
+            if (cloudReset && !localReset) {
+                // Login baru / localStorage kosong: simpan marker reset dari cloud tanpa menghapus data
+                localStorage.setItem(resetKey, cloudReset);
+            } else if (cloudReset && localReset && cloudReset > localReset) {
+                // Ada reset yang lebih baru dari perangkat lain: terapkan isi cloud (jangan timpa cloud dengan kosong!)
+                localStorage.setItem(resetKey, cloudReset);
+
                 localStorage.removeItem('transaksiku_deleted_tx_ids');
                 localStorage.removeItem('transaksiku_deleted_wallet_ids');
                 localStorage.removeItem('transaksiku_deleted_categories');
 
-                state.wallets = [
-                    { id: 1, name: 'Dompet Tunai', balance: 0, type: 'cash' },
-                    { id: 2, name: 'Rekening Bank', balance: 0, type: 'cash' },
-                    { id: 3, name: 'Portofolio Saham', balance: 0, type: 'invest' }
-                ];
-                state.transactions = [];
-                state.customCategories = [];
+                state.wallets = Array.isArray(cloudData.wallets) && cloudData.wallets.length > 0
+                    ? cloudData.wallets
+                    : getDefaultWallets();
+                state.transactions = Array.isArray(cloudData.transactions) ? cloudData.transactions : [];
+                state.customCategories = Array.isArray(cloudData.custom_categories)
+                    ? cloudData.custom_categories
+                    : (Array.isArray(cloudData.customCategories) ? cloudData.customCategories : []);
 
                 localStorage.setItem('keuangan_wallets28', JSON.stringify(state.wallets));
                 localStorage.setItem('keuangan_transactions28', JSON.stringify(state.transactions));
                 localStorage.setItem('transaksiku_custom_categories', JSON.stringify(state.customCategories));
 
                 notifyDataChanged();
-                await syncLocalToCloud(userId);
-                showToast('Sinkronisasi data kosong (reset) dari perangkat lain selesai!');
+                showToast('Sinkronisasi reset dari perangkat lain selesai!');
                 return;
             }
 
@@ -275,11 +291,13 @@ async function pullCloudData(userId) {
         }
     } catch (error) {
         console.error('Gagal mengambil data cloud:', error.message);
+        showToast('Gagal memuat data cloud: ' + error.message);
     }
 }
 
 // Mencadangkan data lokal ke cloud
 async function syncLocalToCloud(userId) {
+    if (isLoggingOut) return;
     if (!userId) {
         const user = auth.currentUser;
         if (!user) return;
@@ -289,17 +307,21 @@ async function syncLocalToCloud(userId) {
     const walletsData = JSON.parse(localStorage.getItem('keuangan_wallets28') || '[]');
     const transactionsData = JSON.parse(localStorage.getItem('keuangan_transactions28') || '[]');
     const categoriesData = JSON.parse(localStorage.getItem('transaksiku_custom_categories') || '[]');
-    const lastReset = localStorage.getItem('transaksiku_last_reset') || '';
+    const lastReset = localStorage.getItem(getResetKey(userId)) || '';
+
+    const payload = {
+        user_id: userId,
+        wallets: walletsData,
+        transactions: transactionsData,
+        custom_categories: categoriesData,
+        updated_at: new Date().toISOString()
+    };
+    if (lastReset) {
+        payload.last_reset = lastReset;
+    }
 
     try {
-        await db.collection('user_sync').doc(userId).set({
-            user_id: userId,
-            wallets: walletsData,
-            transactions: transactionsData,
-            custom_categories: categoriesData,
-            last_reset: lastReset,
-            updated_at: new Date().toISOString()
-        }, { merge: true });
+        await db.collection('user_sync').doc(userId).set(payload, { merge: true });
     } catch (error) {
         console.error('Gagal mencadangkan data:', error.message);
     }
@@ -359,36 +381,35 @@ function subscribeToCloudChanges(userId) {
             const cloudData = doc.data();
 
             // Periksa apakah cloud mengalami reset baru dari perangkat lain
-            const cloudReset = cloudData.last_reset;
-            const localReset = localStorage.getItem('transaksiku_last_reset');
+            const cloudReset = cloudData.last_reset || '';
+            const resetKey = getResetKey(userId);
+            const localReset = localStorage.getItem(resetKey) || '';
             console.log(`[SYNC RESET DEBUG] Snapshot received. cloudReset: "${cloudReset}", localReset: "${localReset}"`);
 
-            if (cloudReset && cloudReset !== localReset) {
-                console.log("[SYNC RESET DEBUG] Reset triggered on another device! Wiping local state...");
-                localStorage.setItem('transaksiku_last_reset', cloudReset);
+            if (cloudReset && !localReset) {
+                localStorage.setItem(resetKey, cloudReset);
+            } else if (cloudReset && localReset && cloudReset > localReset) {
+                console.log("[SYNC RESET DEBUG] Newer reset triggered on another device! Applying cloud state...");
+                localStorage.setItem(resetKey, cloudReset);
 
-                localStorage.removeItem('keuangan_wallets28');
-                localStorage.removeItem('keuangan_transactions28');
-                localStorage.removeItem('transaksiku_custom_categories');
-                localStorage.removeItem('transaksiku_hide_balances');
                 localStorage.removeItem('transaksiku_deleted_tx_ids');
                 localStorage.removeItem('transaksiku_deleted_wallet_ids');
                 localStorage.removeItem('transaksiku_deleted_categories');
 
-                state.wallets = [
-                    { id: 1, name: 'Dompet Tunai', balance: 0, type: 'cash' },
-                    { id: 2, name: 'Rekening Bank', balance: 0, type: 'cash' },
-                    { id: 3, name: 'Portofolio Saham', balance: 0, type: 'invest' }
-                ];
-                state.transactions = [];
-                state.customCategories = [];
+                state.wallets = Array.isArray(cloudData.wallets) && cloudData.wallets.length > 0
+                    ? cloudData.wallets
+                    : getDefaultWallets();
+                state.transactions = Array.isArray(cloudData.transactions) ? cloudData.transactions : [];
+                state.customCategories = Array.isArray(cloudData.custom_categories)
+                    ? cloudData.custom_categories
+                    : (Array.isArray(cloudData.customCategories) ? cloudData.customCategories : []);
 
                 localStorage.setItem('keuangan_wallets28', JSON.stringify(state.wallets));
                 localStorage.setItem('keuangan_transactions28', JSON.stringify(state.transactions));
                 localStorage.setItem('transaksiku_custom_categories', JSON.stringify(state.customCategories));
 
                 notifyDataChanged();
-                console.log("[SYNC RESET DEBUG] Local state wiped successfully.");
+                console.log("[SYNC RESET DEBUG] Local state updated from reset cloud snapshot.");
                 return; // Stop here, no merge or upload back!
             }
 
@@ -461,8 +482,11 @@ async function clearAllDataCloudAndLocal() {
     const resetTimestamp = new Date().toISOString();
     console.log("[SYNC RESET DEBUG] Initializing clearAllDataCloudAndLocal with timestamp:", resetTimestamp);
 
+    const activeUser = auth ? auth.currentUser : null;
+    const resetKey = getResetKey(activeUser ? activeUser.uid : null);
+
     localStorage.setItem('transaksiku_resetting', 'true');
-    localStorage.setItem('transaksiku_last_reset', resetTimestamp);
+    localStorage.setItem(resetKey, resetTimestamp);
 
     localStorage.removeItem('keuangan_wallets28');
     localStorage.removeItem('keuangan_transactions28');
