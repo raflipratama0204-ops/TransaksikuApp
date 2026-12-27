@@ -104,6 +104,17 @@ function notifyDataChanged() {
 
 // Menangani sinkronisasi lokal ke cloud
 let isLoggingOut = false;
+let lastSyncErrorToastAt = 0;
+
+function showSyncErrorToast(message) {
+    const now = Date.now();
+    if (now - lastSyncErrorToastAt > 10000) {
+        lastSyncErrorToastAt = now;
+        if (typeof showToast === 'function') {
+            showToast(message);
+        }
+    }
+}
 
 function getResetKey(userId) {
     return userId ? `transaksiku_last_reset_${userId}` : 'transaksiku_last_reset';
@@ -115,6 +126,80 @@ function getDefaultWallets() {
         { id: 2, name: 'Rekening Bank', balance: 0, type: 'cash' },
         { id: 3, name: 'Portofolio Saham', balance: 0, type: 'invest' }
     ];
+}
+
+function getDefaultBudgetSettings() {
+    return {
+        activeMode: 'envelope',
+        monthlyTotal: 3600000,
+        period: 'monthly',
+        categoryBudgets: {
+            "Makanan & Minuman": 1200000,
+            "Belanja Kebutuhan": 600000,
+            "Belanja Keinginan": 400000,
+            "Transportasi": 400000,
+            "Tagihan & Utilitas": 650000,
+            "Hiburan": 350000
+        },
+        rolloverEnabled: true,
+        rolloverBalance: 0,
+        lastRolloverMonth: null,
+        notificationsEnabled: true,
+        needsCategories: ["Makanan & Minuman", "Belanja Kebutuhan", "Tagihan & Utilitas"],
+        wantsCategories: ["Belanja Keinginan"]
+    };
+}
+
+function clearAccountLocalStorage() {
+    const keysToRemove = [
+        'keuangan_wallets28',
+        'keuangan_transactions28',
+        'transaksiku_custom_categories',
+        'transaksiku_savings_goals',
+        'transaksiku_debts',
+        'transaksiku_receivables',
+        'transaksiku_budget_settings',
+        'transaksiku_hide_balances',
+        'transaksiku_deleted_tx_ids',
+        'transaksiku_deleted_wallet_ids',
+        'transaksiku_deleted_categories',
+        'transaksiku_deleted_goal_ids',
+        'transaksiku_deleted_debt_ids',
+        'transaksiku_deleted_receivable_ids',
+        'transaksiku_last_reset',
+        'transaksiku_last_uid',
+        'transaksiku_pending_sync'
+    ];
+    keysToRemove.forEach(k => localStorage.removeItem(k));
+}
+
+function clearDeletedSyncMarkers() {
+    localStorage.removeItem('transaksiku_deleted_tx_ids');
+    localStorage.removeItem('transaksiku_deleted_wallet_ids');
+    localStorage.removeItem('transaksiku_deleted_categories');
+    localStorage.removeItem('transaksiku_deleted_goal_ids');
+    localStorage.removeItem('transaksiku_deleted_debt_ids');
+    localStorage.removeItem('transaksiku_deleted_receivable_ids');
+}
+
+function mergeById(localArr, cloudArr, deletedIds) {
+    const map = new Map();
+    (cloudArr || []).forEach(item => {
+        if (item && item.id !== undefined && !deletedIds.has(item.id)) {
+            map.set(item.id, item);
+        }
+    });
+    (localArr || []).forEach(item => {
+        if (item && item.id !== undefined && !deletedIds.has(item.id)) {
+            const existing = map.get(item.id);
+            const localTime = item.updatedAt || item.createdAt || 0;
+            const cloudTime = existing ? (existing.updatedAt || existing.createdAt || 0) : -1;
+            if (!existing || localTime >= cloudTime) {
+                map.set(item.id, item);
+            }
+        }
+    });
+    return Array.from(map.values());
 }
 
 function triggerCloudSync() {
@@ -153,10 +238,18 @@ function mergeLocalAndCloud(localData, cloudData) {
     const localWallets = localData.wallets || [];
     const localTransactions = localData.transactions || [];
     const localCategories = localData.customCategories || [];
+    const localSavingsGoals = localData.savingsGoals || [];
+    const localDebts = localData.debts || [];
+    const localReceivables = localData.receivables || [];
+    const localBudgetSettings = localData.budgetSettings || null;
 
     const cloudWallets = cloudData.wallets || [];
     const cloudTransactions = cloudData.transactions || [];
     const cloudCategories = cloudData.custom_categories || cloudData.customCategories || [];
+    const cloudSavingsGoals = cloudData.savings_goals || cloudData.savingsGoals || [];
+    const cloudDebts = cloudData.debts || [];
+    const cloudReceivables = cloudData.receivables || [];
+    const cloudBudgetSettings = cloudData.budget_settings || cloudData.budgetSettings || null;
 
     // 1. Gabungkan Kategori Kustom
     const deletedCategories = new Set(JSON.parse(localStorage.getItem('transaksiku_deleted_categories') || '[]'));
@@ -209,10 +302,29 @@ function mergeLocalAndCloud(localData, cloudData) {
     });
     const mergedWallets = Array.from(mergedWalletsMap.values());
 
+    // 4. Gabungkan Target Tabungan, Hutang, dan Piutang
+    const deletedGoalIds = new Set(JSON.parse(localStorage.getItem('transaksiku_deleted_goal_ids') || '[]'));
+    const deletedDebtIds = new Set(JSON.parse(localStorage.getItem('transaksiku_deleted_debt_ids') || '[]'));
+    const deletedReceivableIds = new Set(JSON.parse(localStorage.getItem('transaksiku_deleted_receivable_ids') || '[]'));
+
+    const mergedSavingsGoals = mergeById(localSavingsGoals, cloudSavingsGoals, deletedGoalIds);
+    const mergedDebts = mergeById(localDebts, cloudDebts, deletedDebtIds);
+    const mergedReceivables = mergeById(localReceivables, cloudReceivables, deletedReceivableIds);
+
+    // 5. Gabungkan Pengaturan Anggaran
+    let mergedBudgetSettings = localBudgetSettings || getDefaultBudgetSettings();
+    if (cloudBudgetSettings && (!localBudgetSettings || (cloudBudgetSettings.updatedAt || 0) >= (localBudgetSettings.updatedAt || 0))) {
+        mergedBudgetSettings = cloudBudgetSettings;
+    }
+
     return {
         wallets: mergedWallets,
         transactions: mergedTransactions,
-        customCategories: mergedCategories
+        customCategories: mergedCategories,
+        savingsGoals: mergedSavingsGoals,
+        debts: mergedDebts,
+        receivables: mergedReceivables,
+        budgetSettings: mergedBudgetSettings
     };
 }
 
@@ -238,9 +350,7 @@ async function pullCloudData(userId) {
                 // Ada reset yang lebih baru dari perangkat lain: terapkan isi cloud (jangan timpa cloud dengan kosong!)
                 localStorage.setItem(resetKey, cloudReset);
 
-                localStorage.removeItem('transaksiku_deleted_tx_ids');
-                localStorage.removeItem('transaksiku_deleted_wallet_ids');
-                localStorage.removeItem('transaksiku_deleted_categories');
+                clearDeletedSyncMarkers();
 
                 state.wallets = Array.isArray(cloudData.wallets) && cloudData.wallets.length > 0
                     ? cloudData.wallets
@@ -249,10 +359,19 @@ async function pullCloudData(userId) {
                 state.customCategories = Array.isArray(cloudData.custom_categories)
                     ? cloudData.custom_categories
                     : (Array.isArray(cloudData.customCategories) ? cloudData.customCategories : []);
+                state.savingsGoals = Array.isArray(cloudData.savings_goals) ? cloudData.savings_goals : [];
+                state.debts = Array.isArray(cloudData.debts) ? cloudData.debts : [];
+                state.receivables = Array.isArray(cloudData.receivables) ? cloudData.receivables : [];
+                state.budgetSettings = cloudData.budget_settings || getDefaultBudgetSettings();
 
                 localStorage.setItem('keuangan_wallets28', JSON.stringify(state.wallets));
                 localStorage.setItem('keuangan_transactions28', JSON.stringify(state.transactions));
                 localStorage.setItem('transaksiku_custom_categories', JSON.stringify(state.customCategories));
+                localStorage.setItem('transaksiku_savings_goals', JSON.stringify(state.savingsGoals));
+                localStorage.setItem('transaksiku_debts', JSON.stringify(state.debts));
+                localStorage.setItem('transaksiku_receivables', JSON.stringify(state.receivables));
+                localStorage.setItem('transaksiku_budget_settings', JSON.stringify(state.budgetSettings));
+                localStorage.removeItem('transaksiku_pending_sync');
 
                 notifyDataChanged();
                 showToast('Sinkronisasi reset dari perangkat lain selesai!');
@@ -262,7 +381,11 @@ async function pullCloudData(userId) {
             const localData = {
                 wallets: JSON.parse(localStorage.getItem('keuangan_wallets28') || '[]'),
                 transactions: JSON.parse(localStorage.getItem('keuangan_transactions28') || '[]'),
-                customCategories: JSON.parse(localStorage.getItem('transaksiku_custom_categories') || '[]')
+                customCategories: JSON.parse(localStorage.getItem('transaksiku_custom_categories') || '[]'),
+                savingsGoals: JSON.parse(localStorage.getItem('transaksiku_savings_goals') || '[]'),
+                debts: JSON.parse(localStorage.getItem('transaksiku_debts') || '[]'),
+                receivables: JSON.parse(localStorage.getItem('transaksiku_receivables') || '[]'),
+                budgetSettings: JSON.parse(localStorage.getItem('transaksiku_budget_settings') || 'null')
             };
 
             const merged = mergeLocalAndCloud(localData, cloudData);
@@ -270,28 +393,42 @@ async function pullCloudData(userId) {
             state.wallets = merged.wallets;
             state.transactions = merged.transactions;
             state.customCategories = merged.customCategories;
+            state.savingsGoals = merged.savingsGoals;
+            state.debts = merged.debts;
+            state.receivables = merged.receivables;
+            state.budgetSettings = merged.budgetSettings;
 
             localStorage.setItem('keuangan_wallets28', JSON.stringify(state.wallets));
             localStorage.setItem('keuangan_transactions28', JSON.stringify(state.transactions));
             localStorage.setItem('transaksiku_custom_categories', JSON.stringify(state.customCategories));
+            localStorage.setItem('transaksiku_savings_goals', JSON.stringify(state.savingsGoals));
+            localStorage.setItem('transaksiku_debts', JSON.stringify(state.debts));
+            localStorage.setItem('transaksiku_receivables', JSON.stringify(state.receivables));
+            localStorage.setItem('transaksiku_budget_settings', JSON.stringify(state.budgetSettings));
 
             // Bersihkan daftar penghapusan karena data sudah digabung
-            localStorage.removeItem('transaksiku_deleted_tx_ids');
-            localStorage.removeItem('transaksiku_deleted_wallet_ids');
-            localStorage.removeItem('transaksiku_deleted_categories');
+            clearDeletedSyncMarkers();
 
             notifyDataChanged();
 
             // Perbarui cloud dengan hasil penggabungan
             await syncLocalToCloud(userId);
-            showToast('Sinkronisasi selesai. Data berhasil digabungkan!');
+            if (localStorage.getItem('transaksiku_pending_sync') !== 'true') {
+                showToast('Sinkronisasi selesai. Data berhasil digabungkan!');
+            }
         } else {
             showToast('Membuat backup cloud pertama kali...');
             await syncLocalToCloud(userId);
         }
     } catch (error) {
         console.error('Gagal mengambil data cloud:', error.message);
-        showToast('Gagal memuat data cloud: ' + error.message);
+        localStorage.setItem('transaksiku_pending_sync', 'true');
+        const isPermissionErr = error.code === 'permission-denied' || (error.message || '').toLowerCase().includes('permission');
+        if (isPermissionErr) {
+            showSyncErrorToast('⚠️ Gagal memuat data cloud (izin ditolak / aturan Firestore kedaluwarsa). Jangan logout agar data lokal tidak hilang!');
+        } else {
+            showSyncErrorToast('Gagal memuat data cloud: ' + error.message);
+        }
     }
 }
 
@@ -307,6 +444,10 @@ async function syncLocalToCloud(userId) {
     const walletsData = JSON.parse(localStorage.getItem('keuangan_wallets28') || '[]');
     const transactionsData = JSON.parse(localStorage.getItem('keuangan_transactions28') || '[]');
     const categoriesData = JSON.parse(localStorage.getItem('transaksiku_custom_categories') || '[]');
+    const savingsGoalsData = JSON.parse(localStorage.getItem('transaksiku_savings_goals') || '[]');
+    const debtsData = JSON.parse(localStorage.getItem('transaksiku_debts') || '[]');
+    const receivablesData = JSON.parse(localStorage.getItem('transaksiku_receivables') || '[]');
+    const budgetSettingsData = JSON.parse(localStorage.getItem('transaksiku_budget_settings') || 'null') || getDefaultBudgetSettings();
     const lastReset = localStorage.getItem(getResetKey(userId)) || '';
 
     const payload = {
@@ -314,6 +455,10 @@ async function syncLocalToCloud(userId) {
         wallets: walletsData,
         transactions: transactionsData,
         custom_categories: categoriesData,
+        savings_goals: savingsGoalsData,
+        debts: debtsData,
+        receivables: receivablesData,
+        budget_settings: budgetSettingsData,
         updated_at: new Date().toISOString()
     };
     if (lastReset) {
@@ -322,8 +467,16 @@ async function syncLocalToCloud(userId) {
 
     try {
         await db.collection('user_sync').doc(userId).set(payload, { merge: true });
+        localStorage.removeItem('transaksiku_pending_sync');
     } catch (error) {
         console.error('Gagal mencadangkan data:', error.message);
+        localStorage.setItem('transaksiku_pending_sync', 'true');
+        const isPermissionErr = error.code === 'permission-denied' || (error.message || '').toLowerCase().includes('permission');
+        if (isPermissionErr) {
+            showSyncErrorToast('⚠️ Backup cloud gagal (izin ditolak / aturan Firestore kedaluwarsa). Data hanya tersimpan lokal — JANGAN logout!');
+        } else {
+            showSyncErrorToast('⚠️ Gagal mencadangkan data ke cloud: ' + error.message);
+        }
     }
 }
 
@@ -369,6 +522,10 @@ function areCategoriesEqual(arrA, arrB) {
     return true;
 }
 
+function areJsonEqual(a, b) {
+    return JSON.stringify(a || null) === JSON.stringify(b || null);
+}
+
 function subscribeToCloudChanges(userId) {
     if (unsubscribeRealtime) {
         console.log("[SYNC RESET DEBUG] Unsubscribing existing listener.");
@@ -392,9 +549,7 @@ function subscribeToCloudChanges(userId) {
                 console.log("[SYNC RESET DEBUG] Newer reset triggered on another device! Applying cloud state...");
                 localStorage.setItem(resetKey, cloudReset);
 
-                localStorage.removeItem('transaksiku_deleted_tx_ids');
-                localStorage.removeItem('transaksiku_deleted_wallet_ids');
-                localStorage.removeItem('transaksiku_deleted_categories');
+                clearDeletedSyncMarkers();
 
                 state.wallets = Array.isArray(cloudData.wallets) && cloudData.wallets.length > 0
                     ? cloudData.wallets
@@ -403,10 +558,19 @@ function subscribeToCloudChanges(userId) {
                 state.customCategories = Array.isArray(cloudData.custom_categories)
                     ? cloudData.custom_categories
                     : (Array.isArray(cloudData.customCategories) ? cloudData.customCategories : []);
+                state.savingsGoals = Array.isArray(cloudData.savings_goals) ? cloudData.savings_goals : [];
+                state.debts = Array.isArray(cloudData.debts) ? cloudData.debts : [];
+                state.receivables = Array.isArray(cloudData.receivables) ? cloudData.receivables : [];
+                state.budgetSettings = cloudData.budget_settings || getDefaultBudgetSettings();
 
                 localStorage.setItem('keuangan_wallets28', JSON.stringify(state.wallets));
                 localStorage.setItem('keuangan_transactions28', JSON.stringify(state.transactions));
                 localStorage.setItem('transaksiku_custom_categories', JSON.stringify(state.customCategories));
+                localStorage.setItem('transaksiku_savings_goals', JSON.stringify(state.savingsGoals));
+                localStorage.setItem('transaksiku_debts', JSON.stringify(state.debts));
+                localStorage.setItem('transaksiku_receivables', JSON.stringify(state.receivables));
+                localStorage.setItem('transaksiku_budget_settings', JSON.stringify(state.budgetSettings));
+                localStorage.removeItem('transaksiku_pending_sync');
 
                 notifyDataChanged();
                 console.log("[SYNC RESET DEBUG] Local state updated from reset cloud snapshot.");
@@ -416,34 +580,44 @@ function subscribeToCloudChanges(userId) {
             const localData = {
                 wallets: JSON.parse(localStorage.getItem('keuangan_wallets28') || '[]'),
                 transactions: JSON.parse(localStorage.getItem('keuangan_transactions28') || '[]'),
-                customCategories: JSON.parse(localStorage.getItem('transaksiku_custom_categories') || '[]')
+                customCategories: JSON.parse(localStorage.getItem('transaksiku_custom_categories') || '[]'),
+                savingsGoals: JSON.parse(localStorage.getItem('transaksiku_savings_goals') || '[]'),
+                debts: JSON.parse(localStorage.getItem('transaksiku_debts') || '[]'),
+                receivables: JSON.parse(localStorage.getItem('transaksiku_receivables') || '[]'),
+                budgetSettings: JSON.parse(localStorage.getItem('transaksiku_budget_settings') || 'null')
             };
 
             const merged = mergeLocalAndCloud(localData, cloudData);
 
-            const currentTransactions = JSON.parse(localStorage.getItem('keuangan_transactions28') || '[]');
-            const currentWallets = JSON.parse(localStorage.getItem('keuangan_wallets28') || '[]');
-            const currentCategories = JSON.parse(localStorage.getItem('transaksiku_custom_categories') || '[]');
-
             const hasChanges =
-                !areTransactionsEqual(currentTransactions, merged.transactions) ||
-                !areWalletsEqual(currentWallets, merged.wallets) ||
-                !areCategoriesEqual(currentCategories, merged.customCategories);
+                !areTransactionsEqual(localData.transactions, merged.transactions) ||
+                !areWalletsEqual(localData.wallets, merged.wallets) ||
+                !areCategoriesEqual(localData.customCategories, merged.customCategories) ||
+                !areJsonEqual(localData.savingsGoals, merged.savingsGoals) ||
+                !areJsonEqual(localData.debts, merged.debts) ||
+                !areJsonEqual(localData.receivables, merged.receivables) ||
+                !areJsonEqual(localData.budgetSettings, merged.budgetSettings);
 
             if (hasChanges) {
                 console.log("[SYNC RESET DEBUG] Changes detected. Updating local storage.");
                 localStorage.setItem('keuangan_wallets28', JSON.stringify(merged.wallets));
                 localStorage.setItem('keuangan_transactions28', JSON.stringify(merged.transactions));
                 localStorage.setItem('transaksiku_custom_categories', JSON.stringify(merged.customCategories));
+                localStorage.setItem('transaksiku_savings_goals', JSON.stringify(merged.savingsGoals));
+                localStorage.setItem('transaksiku_debts', JSON.stringify(merged.debts));
+                localStorage.setItem('transaksiku_receivables', JSON.stringify(merged.receivables));
+                localStorage.setItem('transaksiku_budget_settings', JSON.stringify(merged.budgetSettings));
 
                 state.wallets = merged.wallets;
                 state.transactions = merged.transactions;
                 state.customCategories = merged.customCategories;
+                state.savingsGoals = merged.savingsGoals;
+                state.debts = merged.debts;
+                state.receivables = merged.receivables;
+                state.budgetSettings = merged.budgetSettings;
 
                 // Bersihkan daftar penghapusan karena data sudah digabung
-                localStorage.removeItem('transaksiku_deleted_tx_ids');
-                localStorage.removeItem('transaksiku_deleted_wallet_ids');
-                localStorage.removeItem('transaksiku_deleted_categories');
+                clearDeletedSyncMarkers();
 
                 notifyDataChanged();
 
@@ -451,11 +625,19 @@ function subscribeToCloudChanges(userId) {
                 const cloudWallets = cloudData.wallets || [];
                 const cloudTransactions = cloudData.transactions || [];
                 const cloudCategories = cloudData.custom_categories || [];
+                const cloudSavingsGoals = cloudData.savings_goals || [];
+                const cloudDebts = cloudData.debts || [];
+                const cloudReceivables = cloudData.receivables || [];
+                const cloudBudgetSettings = cloudData.budget_settings || null;
 
                 const needsUpload =
                     !areWalletsEqual(cloudWallets, merged.wallets) ||
                     !areTransactionsEqual(cloudTransactions, merged.transactions) ||
-                    !areCategoriesEqual(cloudCategories, merged.customCategories);
+                    !areCategoriesEqual(cloudCategories, merged.customCategories) ||
+                    !areJsonEqual(cloudSavingsGoals, merged.savingsGoals) ||
+                    !areJsonEqual(cloudDebts, merged.debts) ||
+                    !areJsonEqual(cloudReceivables, merged.receivables) ||
+                    !areJsonEqual(cloudBudgetSettings, merged.budgetSettings);
 
                 if (needsUpload) {
                     console.log("[SYNC RESET DEBUG] Cloud needs upload. Syncing local to cloud.");
@@ -465,6 +647,11 @@ function subscribeToCloudChanges(userId) {
         }
     }, (error) => {
         console.error('Realtime sync error:', error);
+        localStorage.setItem('transaksiku_pending_sync', 'true');
+        const isPermissionErr = error.code === 'permission-denied' || (error.message || '').toLowerCase().includes('permission');
+        if (isPermissionErr) {
+            showSyncErrorToast('⚠️ Koneksi cloud terputus (izin ditolak / aturan Firestore kedaluwarsa). Jangan logout!');
+        }
     });
 }
 
@@ -491,23 +678,30 @@ async function clearAllDataCloudAndLocal() {
     localStorage.removeItem('keuangan_wallets28');
     localStorage.removeItem('keuangan_transactions28');
     localStorage.removeItem('transaksiku_custom_categories');
+    localStorage.removeItem('transaksiku_savings_goals');
+    localStorage.removeItem('transaksiku_debts');
+    localStorage.removeItem('transaksiku_receivables');
+    localStorage.removeItem('transaksiku_budget_settings');
     localStorage.removeItem('transaksiku_hide_balances');
-    localStorage.removeItem('transaksiku_deleted_tx_ids');
-    localStorage.removeItem('transaksiku_deleted_wallet_ids');
-    localStorage.removeItem('transaksiku_deleted_categories');
+    localStorage.removeItem('transaksiku_pending_sync');
+    clearDeletedSyncMarkers();
 
-    state.wallets = [
-        { id: 1, name: 'Dompet Tunai', balance: 0, type: 'cash' },
-        { id: 2, name: 'Rekening Bank', balance: 0, type: 'cash' },
-        { id: 3, name: 'Portofolio Saham', balance: 0, type: 'invest' }
-    ];
+    state.wallets = getDefaultWallets();
     state.transactions = [];
     state.customCategories = [];
+    state.savingsGoals = [];
+    state.debts = [];
+    state.receivables = [];
+    state.budgetSettings = getDefaultBudgetSettings();
 
     // Tulis langsung data default bersih ke localStorage agar state lokal sinkron
     localStorage.setItem('keuangan_wallets28', JSON.stringify(state.wallets));
     localStorage.setItem('keuangan_transactions28', JSON.stringify(state.transactions));
     localStorage.setItem('transaksiku_custom_categories', JSON.stringify(state.customCategories));
+    localStorage.setItem('transaksiku_savings_goals', JSON.stringify(state.savingsGoals));
+    localStorage.setItem('transaksiku_debts', JSON.stringify(state.debts));
+    localStorage.setItem('transaksiku_receivables', JSON.stringify(state.receivables));
+    localStorage.setItem('transaksiku_budget_settings', JSON.stringify(state.budgetSettings));
 
     notifyDataChanged();
 
@@ -521,6 +715,10 @@ async function clearAllDataCloudAndLocal() {
                 wallets: state.wallets,
                 transactions: [],
                 custom_categories: [],
+                savings_goals: [],
+                debts: [],
+                receivables: [],
+                budget_settings: state.budgetSettings,
                 last_reset: resetTimestamp,
                 updated_at: resetTimestamp
             });
@@ -599,6 +797,11 @@ function updateSavingsGoal(id, updatedFields) {
 function deleteSavingsGoal(id) {
     if (!state.savingsGoals) return;
     state.savingsGoals = state.savingsGoals.filter(g => g.id !== id);
+    const deletedGoalIds = JSON.parse(localStorage.getItem('transaksiku_deleted_goal_ids') || '[]');
+    if (!deletedGoalIds.includes(id)) {
+        deletedGoalIds.push(id);
+        localStorage.setItem('transaksiku_deleted_goal_ids', JSON.stringify(deletedGoalIds));
+    }
     // Jika semua target tabungan sudah dihapus dan kantong impian sudah kosong (saldo 0), bersihkan dari daftar dompet
     if (state.savingsGoals.length === 0) {
         state.wallets = (state.wallets || []).filter(w => !((w.id === 999001 || w.name === '🐷 Tabungan Impian') && w.balance === 0));
@@ -787,6 +990,11 @@ function updateDebt(id, updatedFields) {
 function deleteDebt(id) {
     if (!state.debts) return;
     state.debts = state.debts.filter(d => d.id !== id);
+    const deletedDebtIds = JSON.parse(localStorage.getItem('transaksiku_deleted_debt_ids') || '[]');
+    if (!deletedDebtIds.includes(id)) {
+        deletedDebtIds.push(id);
+        localStorage.setItem('transaksiku_deleted_debt_ids', JSON.stringify(deletedDebtIds));
+    }
     saveData();
 }
 
@@ -902,6 +1110,11 @@ function updateReceivable(id, updatedFields) {
 function deleteReceivable(id) {
     if (!state.receivables) return;
     state.receivables = state.receivables.filter(r => r.id !== id);
+    const deletedReceivableIds = JSON.parse(localStorage.getItem('transaksiku_deleted_receivable_ids') || '[]');
+    if (!deletedReceivableIds.includes(id)) {
+        deletedReceivableIds.push(id);
+        localStorage.setItem('transaksiku_deleted_receivable_ids', JSON.stringify(deletedReceivableIds));
+    }
     saveData();
 }
 

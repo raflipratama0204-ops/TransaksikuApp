@@ -39,6 +39,17 @@ async function mockGoogleLogin() {
     if (btn.innerText.includes('Masuk')) {
         await performGoogleLogin(true);
     } else {
+        // Cegah kehilangan data jika masih ada perubahan lokal yang belum tersinkron ke cloud
+        if (localStorage.getItem('transaksiku_pending_sync') === 'true') {
+            const proceedLogout = await customConfirm(
+                'Ada perubahan data yang belum berhasil dicadangkan ke cloud (misalnya karena koneksi atau izin Firestore bermasalah).\n\nJika Anda keluar sekarang, data lokal tersebut akan terhapus dan bisa hilang. Tetap keluar akun?',
+                'Peringatan Data Belum Tersinkron'
+            );
+            if (!proceedLogout) {
+                return;
+            }
+        }
+
         // Hentikan sinkronisasi & listener realtime sebelum keluar agar tidak menimpa cloud dengan data kosong
         isLoggingOut = true;
         if (unsubscribeRealtime) {
@@ -47,15 +58,7 @@ async function mockGoogleLogin() {
         }
 
         auth.signOut().then(() => {
-            localStorage.removeItem('keuangan_wallets28');
-            localStorage.removeItem('keuangan_transactions28');
-            localStorage.removeItem('transaksiku_custom_categories');
-            localStorage.removeItem('transaksiku_hide_balances');
-            localStorage.removeItem('transaksiku_deleted_tx_ids');
-            localStorage.removeItem('transaksiku_deleted_wallet_ids');
-            localStorage.removeItem('transaksiku_deleted_categories');
-            localStorage.removeItem('transaksiku_last_reset');
-            localStorage.removeItem('transaksiku_last_uid');
+            clearAccountLocalStorage();
             localStorage.removeItem('transaksiku_entry_choice');
             localStorage.removeItem('transaksiku_user_logged_in');
             showToast('Berhasil keluar akun.');
@@ -345,17 +348,15 @@ auth.onAuthStateChanged(async (user) => {
         isLoggingOut = false;
         const lastUid = localStorage.getItem('transaksiku_last_uid');
         if (lastUid && lastUid !== user.uid) {
-            // Pengguna berganti akun: bersihkan data lokal akun sebelumnya agar tidak tercampur
-            localStorage.removeItem('keuangan_wallets28');
-            localStorage.removeItem('keuangan_transactions28');
-            localStorage.removeItem('transaksiku_custom_categories');
-            localStorage.removeItem('transaksiku_deleted_tx_ids');
-            localStorage.removeItem('transaksiku_deleted_wallet_ids');
-            localStorage.removeItem('transaksiku_deleted_categories');
-            localStorage.removeItem('transaksiku_last_reset');
+            // Pengguna berganti akun: bersihkan seluruh data lokal akun sebelumnya agar tidak tercampur
+            clearAccountLocalStorage();
             state.wallets = [];
             state.transactions = [];
             state.customCategories = [];
+            state.savingsGoals = [];
+            state.debts = [];
+            state.receivables = [];
+            state.budgetSettings = getDefaultBudgetSettings();
         }
         localStorage.setItem('transaksiku_last_uid', user.uid);
         localStorage.setItem('transaksiku_entry_choice', 'online');
@@ -390,15 +391,7 @@ auth.onAuthStateChanged(async (user) => {
 
         // Hapus data lokal jika sebelumnya online untuk mencegah kebocoran data saat logout/sesi habis
         if (localStorage.getItem('transaksiku_entry_choice') === 'online') {
-            localStorage.removeItem('keuangan_wallets28');
-            localStorage.removeItem('keuangan_transactions28');
-            localStorage.removeItem('transaksiku_custom_categories');
-            localStorage.removeItem('transaksiku_hide_balances');
-            localStorage.removeItem('transaksiku_deleted_tx_ids');
-            localStorage.removeItem('transaksiku_deleted_wallet_ids');
-            localStorage.removeItem('transaksiku_deleted_categories');
-            localStorage.removeItem('transaksiku_last_reset');
-            localStorage.removeItem('transaksiku_last_uid');
+            clearAccountLocalStorage();
         }
 
         localStorage.removeItem('transaksiku_entry_choice');
